@@ -362,6 +362,18 @@ class TacticalCaptureAgent(CaptureAgent):
         super().register_initial_state(game_state)
         if self.shared_state is None:
             self.shared_state = SharedTeamState(self.red)
+        # Reset shared memory once per match, including repeated layouts.
+        # Both teammates keep the same shared object.
+        registered = getattr(self.shared_state, '_registered_agents', set())
+        if self.index in registered:
+            self.shared_state.__init__(self.red)
+            registered = set()
+        registered.add(self.index)
+        self.shared_state._registered_agents = registered
+        self.recent_positions.clear()
+        self.observation_history = []
+        if hasattr(self, 'patrol_index'):
+            self.patrol_index = 0
         self.shared_state.setup(game_state, self.red, self.distancer)
 
     def is_home_side(self, pos):
@@ -1041,3 +1053,177 @@ class DefensiveTacticalAgent(TacticalCaptureAgent):
 # Link aliases for create_team backward compatibility
 OffensiveReflexAgent = OffensiveTacticalAgent
 DefensiveReflexAgent = DefensiveTacticalAgent
+
+# A* and bounded local minimax.
+
+from heapq import heappush, heappop
+from functools import lru_cache
+from time import perf_counter
+
+
+class EnhancedOffensiveAgent(OffensiveTacticalAgent):
+    """Keep original strategy, enhance only navigation and local safety."""
+    USE_ASTAR = True
+    USE_MINIMAX = True
+
+    def choose_action(self, game_state):
+        self._extra_deadline = perf_counter() + 0.15
+        self._extra_state = game_state
+        self._extra_position = game_state.get_agent_position(self.index)
+        self._extra_ghosts = []
+        for i in self.get_opponents(game_state):
+            enemy = game_state.get_agent_state(i)
+            p = enemy.get_position()
+            if (p is not None and not enemy.is_pacman and enemy.scared_timer <= 2
+                    and p == nearest_point(p)):
+                self._extra_ghosts.append((p, enemy.scared_timer))
+        self._extra_capsules = set(self.get_capsules(game_state))
+        self._extra_goal = None
+        self._extra_risk_cache = {}
+        try:
+            proposed = super().choose_action(game_state)
+            if not self.USE_MINIMAX or perf_counter() >= self._extra_deadline:
+                return proposed
+            return self._extra_safety_check(game_state, proposed)
+        finally:
+            self._extra_state = None
+
+    def _extra_risk(self, pos):
+        """Nonnegative extra traversal cost from visible ghosts only."""
+        if self.is_home_side(pos) or pos in self._extra_capsules:
+            return 0.0
+        if pos not in self._extra_risk_cache:
+            penalties = (40.0, 18.0, 6.0, 2.0, 0.5)
+            cost = 0.0
+            for ghost, timer in self._extra_ghosts:
+                d = int(self.get_maze_distance(pos, ghost))
+                if d < len(penalties):
+                    cost += penalties[d] * (0.5 if timer == 2 else 1.0)
+            self._extra_risk_cache[pos] = cost
+        return self._extra_risk_cache[pos]
+
+    def bfs_shortest_path(self, start_pos, target_positions, forbidden_positions=None):
+        """Use A* only for original danger-aware calls; otherwise keep BFS.
+        Preserve original goals, forbidden cells and return signature.
+        """
+        if (self.USE_ASTAR and getattr(self, '_extra_state', None) is not None
+                and forbidden_positions is not None and self._extra_ghosts
+                and start_pos == self._extra_position
+                and perf_counter() < self._extra_deadline):
+            answer = self._extra_astar(start_pos, target_positions, forbidden_positions)
+            if answer is not None:
+                self._extra_goal = answer[2]
+                return answer
+        answer = super().bfs_shortest_path(start_pos, target_positions, forbidden_positions)
+        if answer[0] is not None:
+            self._extra_goal = answer[2]
+        return answer
+
+    def _extra_astar(self, start, targets, forbidden):
+        """f = g + h, with exact relaxed maze distance as h."""
+        if start is None or not targets:
+            return None
+        goals = set(targets)
+        blocked = set(forbidden)
+        if start in goals:
+            return Directions.STOP, 0, start
+        goals -= blocked
+        if not goals:
+            return None
+        graph = self.shared_state.legal_neighbors
+        legal = set(self._extra_state.get_legal_actions(self.index))
+        def heuristic(p):
+            return min(self.get_maze_distance(p, goal) for goal in goals)
+        moves = ((Directions.NORTH, 0, 1), (Directions.SOUTH, 0, -1),
+                 (Directions.EAST, 1, 0), (Directions.WEST, -1, 0))
+        frontier = [(heuristic(start), 0.0, 0, start, '')]
+        best = {start: 0.0}
+        while frontier:
+            if perf_counter() >= self._extra_deadline:
+                return None
+            _, cost, steps, p, first = heappop(frontier)
+            if cost > best.get(p, float('inf')):
+                continue
+            if p in goals:
+                return first, steps, p
+            for action, dx, dy in moves:
+                q = (p[0] + dx, p[1] + dy)
+                if q not in graph.get(p, ()) or q in blocked:
+                    continue
+                if not first and action not in legal:
+                    continue
+                new_cost = cost + 1.0 + self._extra_risk(q)
+                if not first:
+                    new_cost += 0.25 * self.recent_positions.count(q)
+                if new_cost < best.get(q, float('inf')):
+                    best[q] = new_cost
+                    heappush(frontier, (new_cost + heuristic(q), new_cost,
+                                        steps + 1, q, first or action))
+        return None
+
+    def _extra_safety_check(self, state, proposed):
+        """Veto a predicted forced capture only when another move survives.
+        Reduced pursuit game, nearest visible ghost, three ghost replies.
+        """
+        p = self._extra_position
+        if proposed == Directions.STOP or p not in self.shared_state.legal_neighbors:
+            return proposed
+        close = [g for g, t in self._extra_ghosts
+                 if t == 0 and self.get_maze_distance(p, g) <= 5]
+        if not close:
+            return proposed
+        me = state.get_agent_state(self.index)
+        if self.check_seppuku_needed(p, self.get_dangerous_ghosts(state), me.num_carrying)[0]:
+            return proposed
+        ghost = min(close, key=lambda g: self.get_maze_distance(p, g))
+        graph = self.shared_state.legal_neighbors
+        caps = self._extra_capsules
+        home = self.is_home_side
+        @lru_cache(maxsize=None)
+        def max_node(pos, g, depth):
+            if home(pos) or pos in caps:
+                return True
+            if pos == g:
+                return False
+            if depth == 0:
+                return True
+            return any(min_node(q, g, depth) for q in [pos] + graph[pos])
+        @lru_cache(maxsize=None)
+        def min_node(pos, g, depth):
+            if perf_counter() >= self._extra_deadline:
+                raise TimeoutError
+            if home(pos) or pos in caps:
+                return True
+            if pos == g:
+                return False
+            return all(max_node(pos, q, depth - 1)
+                       for q in [g] + [v for v in graph[g] if not home(v)])
+        options = {}
+        for a in state.get_legal_actions(self.index):
+            if a == Directions.STOP:
+                continue
+            dx, dy = Actions.direction_to_vector(a)
+            q = (int(p[0] + dx), int(p[1] + dy))
+            if q in graph:
+                options[a] = q
+        if proposed not in options:
+            return proposed
+        try:
+            if min_node(options[proposed], ghost, 3):
+                return proposed
+            safe = [(a, q) for a, q in options.items() if min_node(q, ghost, 3)]
+        except TimeoutError:
+            return proposed
+        if not safe:
+            return proposed
+        goal = self._extra_goal
+        def rank(item):
+            a, q = item
+            progress = self.get_maze_distance(q, goal) if goal is not None else 0
+            return progress + self._extra_risk(q) + 0.25 * self.recent_positions.count(q)
+        return min(safe, key=rank)[0]
+
+
+OriginalOffensiveTacticalAgent = OffensiveTacticalAgent
+OffensiveTacticalAgent = EnhancedOffensiveAgent
+OffensiveReflexAgent = EnhancedOffensiveAgent
